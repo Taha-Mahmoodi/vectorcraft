@@ -136,6 +136,14 @@ impl Builder {
                 // A clipping group whose clipping path keeps the container's paint: its fill
                 // behind the clipped objects and its outline over them.
                 cd::Object::Clip { container, objects } => {
+                    if !super::has_art(objects) {
+                        // The old reader kept only this ordinary shape. Build its path once,
+                        // including an outline behind its fill, within the ordinary-shape budget.
+                        let Some(plain) = self.shape(container, to_doc, false) else { continue };
+                        self.note_omitted_images(objects, depth + 1);
+                        out.push(with_flags(plain, container.flags));
+                        continue;
+                    }
                     // A clipping path's stroke paints over the clipped objects, so an outline
                     // behind the fill becomes a shape of its own below the clipping group, the
                     // two in a group of their own.
@@ -148,22 +156,6 @@ impl Builder {
                     };
                     let Some(clip) = clip else { continue };
                     let contents = self.objects_at(objects, to_doc, depth + 1);
-                    if contents.is_empty() && !super::has_art(objects) {
-                        // The old reader returned an ordinary container shape when every
-                        // clipped object was unsupported. Keep that partial-import contract.
-                        let mut plain = match outline {
-                            Some(mut outline) => {
-                                Arc::make_mut(&mut outline).appearance.items.extend(clip.appearance.items.iter().cloned());
-                                outline
-                            }
-                            None => clip,
-                        };
-                        if let NodeKind::Path { clipping, .. } = &mut Arc::make_mut(&mut plain).kind {
-                            *clipping = false;
-                        }
-                        out.push(with_flags(plain, container.flags));
-                        continue;
-                    }
                     let mut children = vec![clip];
                     children.extend(contents);
                     let mut group = Node::new(self.doc.alloc_id(), NodeKind::Group { children, clip: true });
@@ -192,6 +184,21 @@ impl Builder {
             }
         }
         out
+    }
+
+    /// Walk omitted bitmap-only groups for warnings without allocating candidate art.
+    fn note_omitted_images(&mut self, objects: &[cd::Object], depth: usize) {
+        if depth > MAX_DEPTH {
+            self.note(Warning::TooDeep);
+            return;
+        }
+        for o in objects {
+            match o {
+                cd::Object::Image(_) => self.note(Warning::UnsupportedObjects),
+                cd::Object::Group { objects, .. } => self.note_omitted_images(objects, depth + 1),
+                cd::Object::Shape(_) | cd::Object::Clip { .. } => {}
+            }
+        }
     }
 
     /// Shape `s` placed by `to_doc`; as a clipping path when `clipping`.
