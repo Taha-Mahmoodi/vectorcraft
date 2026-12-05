@@ -13,7 +13,7 @@ use vectorcraft_doc::appearance::{Appearance, AppearanceItem, Dash, FillLayer, L
 use vectorcraft_doc::geom::{FillRule, PathData};
 use vectorcraft_doc::{Document, Guide, Knockout, LiveShape, Node, NodeKind};
 
-/// The most nested groups mapped; the reader holds nesting well below it.
+/// The most nested groups mapped, including nesting expanded from clip references.
 const MAX_DEPTH: usize = 256;
 /// The width, in points, of a stroke made from an outline of width 0: the width PDF import gives a
 /// line width of 0 (`crates/pdf/src/import/state.rs`).
@@ -588,7 +588,7 @@ mod tests {
     fn unsupported_bitmaps_do_not_consume_master_copy_budget() {
         for with_art in [false, true] {
             let color = cd::Color::Spot { name: "Bitmap only ink".into(), tint: 1.0, look: Some([1.0, 0.0, 0.0]) };
-            let image = cd::Object::Image(Box::new(cd::Image {
+            let mut image = cd::Object::Image(Box::new(cd::Image {
                 raster: Arc::new(cd::Raster { width: 1, height: 1, pixels: cd::Pixels::Mono(vec![0]), alpha: None }),
                 matrix: cd::Matrix::IDENTITY,
                 fill: None,
@@ -606,7 +606,11 @@ mod tests {
                 blend: cd::Blend::Normal,
                 flags: cd::Flags::default(),
             }));
-            let mut objects = vec![cd::Object::Group { objects: vec![image], flags: cd::Flags::default() }];
+            // Expanded clip/group models can exceed the physical file's nesting limit.
+            for _ in 0..4096 {
+                image = cd::Object::Group { objects: vec![image], flags: cd::Flags::default() };
+            }
+            let mut objects = vec![image];
             if with_art {
                 objects.push(cd::Object::Shape(Box::new(cd::Shape::new(
                     Geometry::Rect { w: 10.0, h: 10.0, radii: [0.0; 4] },

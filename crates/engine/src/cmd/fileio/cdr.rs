@@ -425,31 +425,62 @@ fn project_supported(d: &mut cd::Drawing) {
     }
 }
 
-fn omit_images(objects: &mut Vec<cd::Object>) -> bool {
+fn omit_images(root: &mut Vec<cd::Object>) -> bool {
+    enum Parent {
+        Root,
+        Group(cd::Flags),
+        Clip(Box<cd::Shape>),
+    }
+    struct Frame {
+        objects: Vec<cd::Object>,
+        next: usize,
+        parent: Parent,
+    }
+
+    // Clip references can expand physical file nesting. Keep traversal on the heap and reuse
+    // each object's existing child vector instead of recursing or cloning paths and rasters.
+    let mut frames = vec![Frame { objects: std::mem::take(root), next: 0, parent: Parent::Root }];
     let mut omitted = false;
-    objects.retain_mut(|o| match o {
-        cd::Object::Image(_) => {
-            omitted = true;
-            false
+    loop {
+        let frame = frames.last_mut().unwrap();
+        if frame.next < frame.objects.len() {
+            let i = frame.next;
+            frame.next += 1;
+            // An empty group is a nonallocating tombstone, removed when this vector is complete.
+            let o = std::mem::replace(&mut frame.objects[i], cd::Object::Group { objects: Vec::new(), flags: cd::Flags::default() });
+            match o {
+                cd::Object::Image(_) => omitted = true,
+                cd::Object::Shape(s) => frame.objects[i] = cd::Object::Shape(s),
+                cd::Object::Group { objects, flags } => frames.push(Frame { objects, next: 0, parent: Parent::Group(flags) }),
+                cd::Object::Clip { container, objects } => frames.push(Frame { objects, next: 0, parent: Parent::Clip(container) }),
+            }
+            continue;
         }
-        cd::Object::Shape(_) => true,
-        cd::Object::Group { objects, .. } => {
-            omitted |= omit_images(objects);
-            !objects.is_empty()
-        }
-        cd::Object::Clip { objects, .. } => {
-            omitted |= omit_images(objects);
-            if objects.is_empty() {
-                // Move the existing container box; the temporary empty group allocates nothing.
-                let clip = std::mem::replace(o, cd::Object::Group { objects: Vec::new(), flags: cd::Flags::default() });
-                if let cd::Object::Clip { container, .. } = clip {
-                    *o = cd::Object::Shape(container);
+
+        let Frame { mut objects, parent, .. } = frames.pop().unwrap();
+        objects.retain(|o| !matches!(o, cd::Object::Group { objects, .. } if objects.is_empty()));
+        let o = match parent {
+            Parent::Root => {
+                *root = objects;
+                return omitted;
+            }
+            Parent::Group(flags) => {
+                if objects.is_empty() {
+                    continue;
+                }
+                cd::Object::Group { objects, flags }
+            }
+            Parent::Clip(container) => {
+                if objects.is_empty() {
+                    cd::Object::Shape(container)
+                } else {
+                    cd::Object::Clip { container, objects }
                 }
             }
-            true
-        }
-    });
-    omitted
+        };
+        let frame = frames.last_mut().unwrap();
+        frame.objects[frame.next - 1] = o;
+    }
 }
 
 /// What one copy of the supported projection takes: each object, each subpath and segment of its
