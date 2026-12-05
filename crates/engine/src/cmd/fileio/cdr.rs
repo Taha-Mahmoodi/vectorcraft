@@ -104,14 +104,14 @@ pub(super) fn is_cdr(bytes: &[u8]) -> bool {
 }
 
 pub(super) fn import(bytes: &[u8]) -> Result<(Document, Vec<String>)> {
-    let d = craft_cdr::read(bytes, Limits::default()).map_err(|e| match e {
+    let mut d = craft_cdr::read(bytes, Limits::default()).map_err(|e| match e {
         craft_cdr::Error::Version(v) => {
             let version = v / 100;
             err(format!("CDR {version} drawings can't be opened: VectorCraft reads versions 1 to 27"))
         }
         why => err(format!("this CDR drawing can't be read ({why})")),
     })?;
-    let (doc, mut warnings) = build(&d, note, PAGES_CUT);
+    let (doc, mut warnings) = build(&mut d, note, PAGES_CUT);
     if d.version >= FRAMES_FROM && (d.warnings.contains(&Warning::TooDeep) || warnings.iter().any(|w| w == UNSUPPORTED_OBJECTS)) {
         warnings.push(EMPTY_FRAMES.to_string());
     }
@@ -126,12 +126,13 @@ pub(super) fn is_cmx(bytes: &[u8]) -> bool {
 /// A `.cmx` file with 32-bit coordinates: its pages, layers, groups and curves with uniform fills
 /// and outlines, mapped as a `.cdr` drawing's are.
 pub(super) fn import_cmx(bytes: &[u8]) -> Result<(Document, Vec<String>)> {
-    let d = craft_cdr::read_cmx(bytes, Limits::default()).map_err(|why| err(format!("this CMX file can't be read ({why})")))?;
-    Ok(build(&d, cmx_note, CMX_PAGES_CUT))
+    let mut d = craft_cdr::read_cmx(bytes, Limits::default()).map_err(|why| err(format!("this CMX file can't be read ({why})")))?;
+    Ok(build(&mut d, cmx_note, CMX_PAGES_CUT))
 }
 
 /// The document of `d`, and one warning for each kind of content left out or changed.
-fn build(d: &cd::Drawing, note: fn(Warning) -> &'static str, pages_cut: &str) -> (Document, Vec<String>) {
+fn build(d: &mut cd::Drawing, note: fn(Warning) -> &'static str, pages_cut: &str) -> (Document, Vec<String>) {
+    project_supported(d);
     let mut b = shapes::Builder::new();
     let mut doc = b.document(d);
     let mut warnings: Vec<String> = Vec::new();
@@ -413,51 +414,67 @@ impl shapes::Builder {
     }
 }
 
-/// The old reader removed bitmaps and groups left empty by them. A clip with no remaining
-/// objects became its ordinary container shape, not an empty clipping group.
-fn has_art(objects: &[cd::Object]) -> bool {
-    objects.iter().any(|o| match o {
-        cd::Object::Image(_) => false,
-        cd::Object::Group { objects, .. } => has_art(objects),
-        cd::Object::Shape(_) | cd::Object::Clip { .. } => true,
-    })
+/// Restore the old reader's supported-art model once, before palette learning or master copies.
+fn project_supported(d: &mut cd::Drawing) {
+    let mut omitted = false;
+    for layer in d.pages.iter_mut().flat_map(|p| &mut p.layers).chain(&mut d.master) {
+        omitted |= omit_images(&mut layer.objects);
+    }
+    if omitted && !d.warnings.contains(&Warning::UnsupportedObjects) {
+        d.warnings.push(Warning::UnsupportedObjects);
+    }
 }
 
-/// What one mapped copy of `objects` takes: each mapped object, each subpath and segment of its
-/// path, and each dash of its outline. Unsupported bitmaps add no nodes or pixel payload.
+fn omit_images(objects: &mut Vec<cd::Object>) -> bool {
+    let mut omitted = false;
+    objects.retain_mut(|o| match o {
+        cd::Object::Image(_) => {
+            omitted = true;
+            false
+        }
+        cd::Object::Shape(_) => true,
+        cd::Object::Group { objects, .. } => {
+            omitted |= omit_images(objects);
+            !objects.is_empty()
+        }
+        cd::Object::Clip { objects, .. } => {
+            omitted |= omit_images(objects);
+            if objects.is_empty() {
+                // Move the existing container box; the temporary empty group allocates nothing.
+                let clip = std::mem::replace(o, cd::Object::Group { objects: Vec::new(), flags: cd::Flags::default() });
+                if let cd::Object::Clip { container, .. } = clip {
+                    *o = cd::Object::Shape(container);
+                }
+            }
+            true
+        }
+    });
+    omitted
+}
+
+/// What one copy of the supported projection takes: each object, each subpath and segment of its
+/// path, and each dash of its outline, since every copy builds its own path and dash pattern.
 fn copy_cost(objects: &[cd::Object]) -> usize {
     let mut n: usize = 0;
-    let mut stack: Vec<_> = objects.iter().map(|o| (o, None)).collect();
-    while let Some((o, start)) = stack.pop() {
-        let cost = match o {
-            cd::Object::Image(_) => 0,
-            cd::Object::Shape(s) => 1usize.saturating_add(shape_cost(s)),
-            cd::Object::Group { objects, .. } => match start {
-                Some(before) => usize::from(n > before),
-                None => {
-                    stack.push((o, Some(n)));
-                    stack.extend(objects.iter().map(|o| (o, None)));
-                    0
+    let mut stack: Vec<&cd::Object> = objects.iter().collect();
+    while let Some(o) = stack.pop() {
+        match o {
+            cd::Object::Image(_) => {}
+            cd::Object::Group { objects: kids, .. } => {
+                n = n.saturating_add(1);
+                stack.extend(kids);
+            }
+            cd::Object::Shape(s) => n = n.saturating_add(1).saturating_add(shape_cost(s)),
+            cd::Object::Clip { container, objects } => {
+                n = n.saturating_add(1).saturating_add(shape_cost(container));
+                // A container whose outline is behind its fill is built twice, as that outline
+                // and as the clipping path, inside a group of their own.
+                if container.outline.as_ref().is_some_and(|o| o.behind_fill) {
+                    n = n.saturating_add(2 + path_cost(container));
                 }
-            },
-            cd::Object::Clip { container, objects } => match start {
-                Some(before) => {
-                    let mut cost = 1usize.saturating_add(shape_cost(container));
-                    // Only a frame with mapped contents needs the extra clipping path and
-                    // group around an outline behind its fill.
-                    if n > before && container.outline.as_ref().is_some_and(|o| o.behind_fill) {
-                        cost = cost.saturating_add(2 + path_cost(container));
-                    }
-                    cost
-                }
-                None => {
-                    stack.push((o, Some(n)));
-                    stack.extend(objects.iter().map(|o| (o, None)));
-                    0
-                }
-            },
-        };
-        n = n.saturating_add(cost);
+                stack.extend(objects);
+            }
+        }
     }
     n
 }

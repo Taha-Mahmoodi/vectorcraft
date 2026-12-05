@@ -136,14 +136,6 @@ impl Builder {
                 // A clipping group whose clipping path keeps the container's paint: its fill
                 // behind the clipped objects and its outline over them.
                 cd::Object::Clip { container, objects } => {
-                    if !super::has_art(objects) {
-                        // The old reader kept only this ordinary shape. Build its path once,
-                        // including an outline behind its fill, within the ordinary-shape budget.
-                        let Some(plain) = self.shape(container, to_doc, false) else { continue };
-                        self.note_omitted_images(objects, depth + 1);
-                        out.push(with_flags(plain, container.flags));
-                        continue;
-                    }
                     // A clipping path's stroke paints over the clipped objects, so an outline
                     // behind the fill becomes a shape of its own below the clipping group, the
                     // two in a group of their own.
@@ -184,21 +176,6 @@ impl Builder {
             }
         }
         out
-    }
-
-    /// Walk omitted bitmap-only groups for warnings without allocating candidate art.
-    fn note_omitted_images(&mut self, objects: &[cd::Object], depth: usize) {
-        if depth > MAX_DEPTH {
-            self.note(Warning::TooDeep);
-            return;
-        }
-        for o in objects {
-            match o {
-                cd::Object::Image(_) => self.note(Warning::UnsupportedObjects),
-                cd::Object::Group { objects, .. } => self.note_omitted_images(objects, depth + 1),
-                cd::Object::Shape(_) | cd::Object::Clip { .. } => {}
-            }
-        }
     }
 
     /// Shape `s` placed by `to_doc`; as a clipping path when `clipping`.
@@ -609,54 +586,55 @@ mod tests {
 
     #[test]
     fn unsupported_bitmaps_do_not_consume_master_copy_budget() {
-        let color = cd::Color::Spot { name: "Bitmap only ink".into(), tint: 1.0, look: Some([1.0, 0.0, 0.0]) };
-        let image = cd::Object::Image(Box::new(cd::Image {
-            raster: Arc::new(cd::Raster { width: 1, height: 1, pixels: cd::Pixels::Mono(vec![0]), alpha: None }),
-            matrix: cd::Matrix::IDENTITY,
-            fill: None,
-            outline: Some(cd::Outline {
-                width: 1.0,
-                color: color.clone(),
-                cap: cd::Cap::Butt,
-                join: cd::Join::Miter,
-                dashes: vec![],
-                behind_fill: false,
-                scale_with: false,
-            }),
-            mono: Some(cd::Mono { foreground: Some(color), background: None }),
-            opacity: 1.0,
-            blend: cd::Blend::Normal,
-            flags: cd::Flags::default(),
-        }));
-        let rect = cd::Object::Shape(Box::new(cd::Shape::new(
-            Geometry::Rect { w: 10.0, h: 10.0, radii: [0.0; 4] },
-            cd::Matrix::IDENTITY,
-            Some(cd::Color::Rgb([1.0, 0.0, 0.0])),
-            None,
-        )));
-        let d = cd::Drawing {
-            version: 1300,
-            page_size: None,
-            pages: (0..3).map(|_| cd::Page { size: None, layers: vec![] }).collect(),
-            master: vec![cd::Layer {
-                name: "M".into(),
-                kind: cd::LayerKind::Drawing,
+        for with_art in [false, true] {
+            let color = cd::Color::Spot { name: "Bitmap only ink".into(), tint: 1.0, look: Some([1.0, 0.0, 0.0]) };
+            let image = cd::Object::Image(Box::new(cd::Image {
+                raster: Arc::new(cd::Raster { width: 1, height: 1, pixels: cd::Pixels::Mono(vec![0]), alpha: None }),
+                matrix: cd::Matrix::IDENTITY,
+                fill: None,
+                outline: Some(cd::Outline {
+                    width: 1.0,
+                    color: color.clone(),
+                    cap: cd::Cap::Butt,
+                    join: cd::Join::Miter,
+                    dashes: vec![],
+                    behind_fill: false,
+                    scale_with: false,
+                }),
+                mono: Some(cd::Mono { foreground: Some(color), background: None }),
+                opacity: 1.0,
+                blend: cd::Blend::Normal,
                 flags: cd::Flags::default(),
-                objects: vec![cd::Object::Group { objects: vec![image], flags: cd::Flags::default() }, rect],
+            }));
+            let mut objects = vec![cd::Object::Group { objects: vec![image], flags: cd::Flags::default() }];
+            if with_art {
+                objects.push(cd::Object::Shape(Box::new(cd::Shape::new(
+                    Geometry::Rect { w: 10.0, h: 10.0, radii: [0.0; 4] },
+                    cd::Matrix::IDENTITY,
+                    Some(cd::Color::Rgb([1.0, 0.0, 0.0])),
+                    None,
+                ))));
+            }
+            let mut d = cd::Drawing {
+                version: 1300,
+                page_size: None,
+                pages: (0..3).map(|_| cd::Page { size: None, layers: vec![] }).collect(),
+                master: vec![cd::Layer { name: "M".into(), kind: cd::LayerKind::Drawing, flags: cd::Flags::default(), objects, guides: vec![] }],
                 guides: vec![],
-            }],
-            guides: vec![],
-            warnings: vec![],
-        };
-        let mut b = Builder::new();
-        b.copies_left = 2;
-        let doc = b.document(&d);
-        let copies = doc.layers.first().and_then(|l| l.children()).unwrap();
-        assert_eq!(copies.len(), 2, "the budget pays for the two mapped rectangles, not the unsupported bitmap");
-        assert!(copies.iter().all(|n| matches!(n.kind, NodeKind::Path { .. })));
-        assert!(b.notes.contains(&Warning::UnsupportedObjects) && b.notes.contains(&Warning::TooDeep));
-        assert!(doc.images.is_empty());
-        assert!(!doc.swatches.iter().any(|s| s.name == "Bitmap only ink"));
+                warnings: vec![],
+            };
+            super::super::project_supported(&mut d);
+            let mut b = Builder::new();
+            b.copies_left = 2;
+            let doc = b.document(&d);
+            let copies = doc.layers.first().and_then(|l| l.children()).unwrap();
+            assert_eq!(copies.len(), if with_art { 2 } else { 0 }, "the budget pays only for supported rectangles, not bitmaps");
+            assert!(copies.iter().all(|n| matches!(n.kind, NodeKind::Path { .. })));
+            assert!(d.warnings.contains(&Warning::UnsupportedObjects));
+            assert_eq!(b.notes.contains(&Warning::TooDeep), with_art);
+            assert!(doc.images.is_empty());
+            assert!(!doc.swatches.iter().any(|s| s.name == "Bitmap only ink"));
+        }
     }
 
     #[test]
@@ -690,21 +668,8 @@ mod tests {
                 blend: cd::Blend::Normal,
                 flags: cd::Flags::default(),
             }));
-            let mut b = Builder::new();
             let object = cd::Object::Clip { container: Box::new(container), objects: vec![image] };
-            let nodes = b.objects(std::slice::from_ref(&object), Affine::IDENTITY);
-            let [plain] = nodes.as_slice() else { panic!("{nodes:?}") };
-            assert!(matches!(plain.kind, NodeKind::Path { clipping: false, .. }));
-            assert!(!plain.visible && plain.locked);
-            assert!((plain.opacity - 0.4).abs() < 1e-6 && plain.blend == BlendMode::Multiply);
-            let items = plain.appearance.items.as_slice();
-            if behind {
-                assert!(matches!(items, [AppearanceItem::Stroke(_), AppearanceItem::Fill(_)]));
-            } else {
-                assert!(matches!(items, [AppearanceItem::Fill(_), AppearanceItem::Stroke(_)]));
-            }
-            assert!(b.notes.contains(&Warning::UnsupportedObjects) && b.doc.images.is_empty());
-            let d = cd::Drawing {
+            let mut d = cd::Drawing {
                 version: 1300,
                 page_size: None,
                 pages: (0..2).map(|_| cd::Page { size: None, layers: vec![] }).collect(),
@@ -718,12 +683,23 @@ mod tests {
                 guides: vec![],
                 warnings: vec![],
             };
+            super::super::project_supported(&mut d);
             let mut b = Builder::new();
             b.copies_left = 1;
             let doc = b.document(&d);
             let copied = doc.layers.first().and_then(|l| l.children()).unwrap();
             assert_eq!(copied.len(), 1, "an empty frame costs one ordinary shape, even with an outline behind its fill");
             assert!(matches!(copied[0].kind, NodeKind::Path { clipping: false, .. }));
+            let plain = &copied[0];
+            assert!(!plain.visible && plain.locked);
+            assert!((plain.opacity - 0.4).abs() < 1e-6 && plain.blend == BlendMode::Multiply);
+            let items = plain.appearance.items.as_slice();
+            if behind {
+                assert!(matches!(items, [AppearanceItem::Stroke(_), AppearanceItem::Fill(_)]));
+            } else {
+                assert!(matches!(items, [AppearanceItem::Fill(_), AppearanceItem::Stroke(_)]));
+            }
+            assert!(d.warnings.contains(&Warning::UnsupportedObjects));
             assert!(b.notes.contains(&Warning::TooDeep) && doc.images.is_empty());
         }
     }
