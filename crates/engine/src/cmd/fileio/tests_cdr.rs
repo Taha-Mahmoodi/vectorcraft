@@ -22,6 +22,99 @@ fn paths(doc: &vectorcraft_doc::Document) -> Vec<Node> {
     out
 }
 
+/// A real version-13 bitmap resource for the adapter's unsupported-image contract.
+fn bitmap_file(objects: Vec<synth::Node>, clips: Vec<synth::Node>) -> Vec<u8> {
+    let v = V(1300);
+    let bitmap = synth::Bitmap { model: 5, bpp: 8, width: 2, height: 1, palette: vec![], rows: vec![vec![0, 255]] };
+    let mut doc = vec![list(b"filt", vec![chunk(b"fild", v.fill(1, &synth::color(5, [0, 0, 255, 0])))])];
+    doc.extend(clips);
+    synth::file_of(
+        1300,
+        vec![
+            list(b"bmpt", vec![synth::bmp(v, 1, &bitmap, None)]),
+            list(b"doc ", doc),
+            synth::page(false, vec![synth::layer(v, [0, 0, 0, 0x98], "Art", objects)]),
+        ],
+    )
+}
+
+#[test]
+fn bitmaps_remain_unsupported_without_losing_supported_art() {
+    let v = V(1300);
+    let rect = |w| synth::object(v, 1, &[(20, 1u32.to_le_bytes().to_vec()), (30, v.rect(w, w, 0.0))], None);
+    let bitmap = synth::bitmap_object(v, 1, (-30.0, 20.0), (-10.0, 10.0), None);
+    let bytes = bitmap_file(vec![rect(20.0), bitmap, rect(10.0)], vec![]);
+    let read = craft_cdr::read(&bytes, craft_cdr::Limits::default()).unwrap();
+    assert!(read.warnings.is_empty(), "{:?}", read.warnings);
+    assert!(matches!(read.pages[0].layers[0].objects[1], craft_cdr::model::Object::Image(_)));
+    let mut s = Session::new();
+    let opened = open_bytes(&mut s, "bitmap.cdr", &bytes, None).unwrap();
+    assert!(opened["warnings"].to_string().contains("text, bitmaps"), "{opened}");
+    let doc = &s.doc().unwrap().doc;
+    let art = paths(doc);
+    let widths: Vec<_> = art.iter().map(|n| n.geometric_bounds().unwrap().width().round() as u32).collect();
+    assert_eq!(widths, [10, 20], "supported art retains its bottom-to-top order");
+    assert!(art.iter().all(|n| matches!(n.kind, NodeKind::Path { .. })) && doc.images.is_empty());
+    s.execute("file.new", &json!({"width":100,"height":100})).unwrap();
+    let placed = s.execute("file.place", &json!({"name":"bitmap.cdr", "dataBase64":vectorcraft_format::base64_encode(&bytes)})).unwrap();
+    assert!(placed["warnings"].to_string().contains("text, bitmaps"), "{placed}");
+    let doc = &s.doc().unwrap().doc;
+    let art = paths(doc);
+    let widths: Vec<_> = art.iter().map(|n| n.geometric_bounds().unwrap().width().round() as u32).collect();
+    assert_eq!(widths, [10, 20]);
+    assert!(art.iter().all(|n| matches!(n.kind, NodeKind::Path { .. })) && doc.images.is_empty());
+}
+
+#[test]
+fn unsupported_bitmaps_keep_empty_and_nested_clip_fallbacks() {
+    let v = V(1300);
+    let rect = |w, extra: Vec<(u32, Vec<u8>)>| {
+        let mut args = vec![(20, 1u32.to_le_bytes().to_vec()), (30, v.rect(w, w, 0.0))];
+        args.extend(extra);
+        synth::object(v, 1, &args, None)
+    };
+    let bitmap = || synth::bitmap_object(v, 1, (-30.0, 20.0), (-10.0, 10.0), None);
+    let cases = [
+        (vec![bitmap()], vec![], None),
+        (vec![rect(10.0, vec![]), bitmap()], vec![], Some(10.0)),
+        (vec![rect(20.0, vec![synth::container(6)])], vec![(6, vec![bitmap()])], Some(20.0)),
+        (vec![list(b"grp ", vec![bitmap()])], vec![], None),
+    ];
+    for (objects, extra, child_width) in cases {
+        let mut clips = vec![(5, objects)];
+        clips.extend(extra);
+        let bytes = bitmap_file(vec![rect(40.0, vec![synth::container(5)])], vec![synth::clpt(clips)]);
+        let read = craft_cdr::read(&bytes, craft_cdr::Limits::default()).unwrap();
+        assert!(read.warnings.is_empty(), "{:?}", read.warnings);
+        let mut pending: Vec<_> = read.pages.iter().flat_map(|p| &p.layers).flat_map(|l| &l.objects).collect();
+        let mut images = 0;
+        while let Some(object) = pending.pop() {
+            match object {
+                craft_cdr::model::Object::Image(_) => images += 1,
+                craft_cdr::model::Object::Group { objects, .. } | craft_cdr::model::Object::Clip { objects, .. } => pending.extend(objects),
+                craft_cdr::model::Object::Shape(_) => {}
+            }
+        }
+        assert_eq!(images, 1, "this exercises a genuine decoded bitmap, not a damaged type-5 fixture");
+        let (doc, warnings) = super::cdr::import(&bytes).unwrap();
+        assert_eq!(warnings.iter().filter(|w| w.contains("text, bitmaps")).count(), 1, "{warnings:?}");
+        assert!(warnings.iter().any(|w| w.contains("PowerClip frames whose contents were left out opened empty")), "{warnings:?}");
+        assert!(doc.images.is_empty());
+        let layer = doc.layers.last().unwrap().children().unwrap();
+        let [frame] = layer.as_slice() else { panic!("{layer:?}") };
+        match child_width {
+            None => assert!(matches!(frame.kind, NodeKind::Path { clipping: false, .. })),
+            Some(width) => {
+                let NodeKind::Group { children, clip: true } = &frame.kind else { panic!("{:?}", frame.kind) };
+                assert_eq!(children.len(), 2);
+                assert!(matches!(children[0].kind, NodeKind::Path { clipping: true, .. }));
+                assert!(matches!(children[1].kind, NodeKind::Path { clipping: false, .. }));
+                assert!((children[1].geometric_bounds().unwrap().width() - width).abs() < 0.1);
+            }
+        }
+    }
+}
+
 #[test]
 fn every_version_opens_as_editable_art() {
     // Versions 14 on are ZIP packages.
@@ -537,7 +630,7 @@ fn containers_open_as_clipping_groups() {
     assert!(children[1..].iter().all(|n| matches!(n.kind, NodeKind::Path { clipping: false, .. })));
 }
 
-/// A container whose clipped group holds only objects the reader leaves out (a bitmap here), or
+/// A container whose clipped group holds only objects the reader leaves out (text here), or
 /// whose group holds a container of that same group, opens as a plain shape, and the warnings
 /// say that such frames opened empty.
 #[test]
@@ -554,7 +647,7 @@ fn containers_whose_contents_were_left_out_are_named_in_the_warnings() {
         super::cdr::import(&synth::riff(1100, &[chunk(b"vrsn", 1100u16.to_le_bytes().to_vec()), doc, page])).unwrap()
     };
     let frames = "PowerClip frames whose contents were left out opened empty";
-    let (doc, warnings) = open(vec![synth::object(v, 5, &[(30, v.rect(10.0, 10.0, 0.0))], None)]);
+    let (doc, warnings) = open(vec![synth::object(v, 4, &[], None)]);
     let p = paths(&doc);
     let [frame] = p.as_slice() else { panic!("{p:?}") };
     assert!(matches!(frame.kind, NodeKind::Path { clipping: false, .. }), "{:?}", frame.kind);
@@ -609,16 +702,25 @@ fn a_drawing_the_open_left_things_out_of_is_not_written_over_unasked() {
     let d = std::env::temp_dir().join(format!("vc-cdr-lossy-{}", std::process::id()));
     std::fs::create_dir_all(&d).unwrap();
     let src = d.join("drawing.cdr");
-    let original = synth::sample_file(1300, true);
-    std::fs::write(&src, &original).unwrap();
-    let mut s = Session::new();
-    let opened = s.execute("document.open", &json!({ "path": src.to_string_lossy() })).unwrap();
-    assert!(opened["warnings"].to_string().contains("text, bitmaps"), "{opened}");
-    let e = s.execute("document.export", &json!({ "path": src.to_string_lossy(), "format": "svg" })).unwrap_err().to_string();
-    assert!(e.contains("acknowledgeLoss"), "{e}");
-    assert_eq!(std::fs::read(&src).unwrap(), original);
-    s.execute("document.export", &json!({ "path": src.to_string_lossy(), "format": "svg", "acknowledgeLoss": true })).unwrap();
-    assert_ne!(std::fs::read(&src).unwrap(), original);
+    let v = V(1300);
+    let bitmap = bitmap_file(
+        vec![
+            synth::bitmap_object(v, 1, (-30.0, 20.0), (-10.0, 10.0), None),
+            synth::object(v, 1, &[(20, 1u32.to_le_bytes().to_vec()), (30, v.rect(10.0, 10.0, 0.0))], None),
+        ],
+        vec![],
+    );
+    for original in [synth::sample_file(1300, true), bitmap] {
+        std::fs::write(&src, &original).unwrap();
+        let mut s = Session::new();
+        let opened = s.execute("document.open", &json!({ "path": src.to_string_lossy() })).unwrap();
+        assert!(opened["warnings"].to_string().contains("text, bitmaps"), "{opened}");
+        let e = s.execute("document.export", &json!({ "path": src.to_string_lossy(), "format": "svg" })).unwrap_err().to_string();
+        assert!(e.contains("acknowledgeLoss"), "{e}");
+        assert_eq!(std::fs::read(&src).unwrap(), original);
+        s.execute("document.export", &json!({ "path": src.to_string_lossy(), "format": "svg", "acknowledgeLoss": true })).unwrap();
+        assert_ne!(std::fs::read(&src).unwrap(), original);
+    }
     std::fs::remove_dir_all(d).ok();
 }
 

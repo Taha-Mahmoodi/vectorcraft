@@ -74,6 +74,8 @@ impl Builder {
                         self.learn_spot(c);
                     }
                 }
+                // Bitmaps remain unsupported by this adapter, including their palettes.
+                cd::Object::Image(_) => self.note(Warning::UnsupportedObjects),
                 cd::Object::Group { objects: kids, .. } => stack.extend(kids),
                 cd::Object::Clip { container, objects } => {
                     for c in container.fill.iter().chain(container.outline.iter().map(|o| &o.color)) {
@@ -123,6 +125,7 @@ impl Builder {
         for o in objects.iter().rev() {
             match o {
                 cd::Object::Shape(s) => out.extend(self.shape(s, to_doc, false).map(|n| with_flags(n, s.flags))),
+                cd::Object::Image(_) => self.note(Warning::UnsupportedObjects),
                 cd::Object::Group { objects: kids, flags } => {
                     let children = self.objects_at(kids, to_doc, depth + 1);
                     if !children.is_empty() {
@@ -144,8 +147,25 @@ impl Builder {
                         (None, self.shape(container, to_doc, true))
                     };
                     let Some(clip) = clip else { continue };
+                    let contents = self.objects_at(objects, to_doc, depth + 1);
+                    if contents.is_empty() && !super::has_art(objects) {
+                        // The old reader returned an ordinary container shape when every
+                        // clipped object was unsupported. Keep that partial-import contract.
+                        let mut plain = match outline {
+                            Some(mut outline) => {
+                                Arc::make_mut(&mut outline).appearance.items.extend(clip.appearance.items.iter().cloned());
+                                outline
+                            }
+                            None => clip,
+                        };
+                        if let NodeKind::Path { clipping, .. } = &mut Arc::make_mut(&mut plain).kind {
+                            *clipping = false;
+                        }
+                        out.push(with_flags(plain, container.flags));
+                        continue;
+                    }
                     let mut children = vec![clip];
-                    children.extend(self.objects_at(objects, to_doc, depth + 1));
+                    children.extend(contents);
                     let mut group = Node::new(self.doc.alloc_id(), NodeKind::Group { children, clip: true });
                     // A see-through container's fill knocks out the outline behind it, so the two
                     // parts do not add up their transparency where they overlap; the clipped
@@ -578,6 +598,127 @@ mod tests {
         let copies = doc.layers.first().and_then(|l| l.children()).map_or(0, |c| c.len());
         assert_eq!(copies, 3, "1,000 holds three copies of 300");
         assert!(b.notes.contains(&Warning::TooDeep));
+    }
+
+    #[test]
+    fn unsupported_bitmaps_do_not_consume_master_copy_budget() {
+        let color = cd::Color::Spot { name: "Bitmap only ink".into(), tint: 1.0, look: Some([1.0, 0.0, 0.0]) };
+        let image = cd::Object::Image(Box::new(cd::Image {
+            raster: Arc::new(cd::Raster { width: 1, height: 1, pixels: cd::Pixels::Mono(vec![0]), alpha: None }),
+            matrix: cd::Matrix::IDENTITY,
+            fill: None,
+            outline: Some(cd::Outline {
+                width: 1.0,
+                color: color.clone(),
+                cap: cd::Cap::Butt,
+                join: cd::Join::Miter,
+                dashes: vec![],
+                behind_fill: false,
+                scale_with: false,
+            }),
+            mono: Some(cd::Mono { foreground: Some(color), background: None }),
+            opacity: 1.0,
+            blend: cd::Blend::Normal,
+            flags: cd::Flags::default(),
+        }));
+        let rect = cd::Object::Shape(Box::new(cd::Shape::new(
+            Geometry::Rect { w: 10.0, h: 10.0, radii: [0.0; 4] },
+            cd::Matrix::IDENTITY,
+            Some(cd::Color::Rgb([1.0, 0.0, 0.0])),
+            None,
+        )));
+        let d = cd::Drawing {
+            version: 1300,
+            page_size: None,
+            pages: (0..3).map(|_| cd::Page { size: None, layers: vec![] }).collect(),
+            master: vec![cd::Layer {
+                name: "M".into(),
+                kind: cd::LayerKind::Drawing,
+                flags: cd::Flags::default(),
+                objects: vec![cd::Object::Group { objects: vec![image], flags: cd::Flags::default() }, rect],
+                guides: vec![],
+            }],
+            guides: vec![],
+            warnings: vec![],
+        };
+        let mut b = Builder::new();
+        b.copies_left = 2;
+        let doc = b.document(&d);
+        let copies = doc.layers.first().and_then(|l| l.children()).unwrap();
+        assert_eq!(copies.len(), 2, "the budget pays for the two mapped rectangles, not the unsupported bitmap");
+        assert!(copies.iter().all(|n| matches!(n.kind, NodeKind::Path { .. })));
+        assert!(b.notes.contains(&Warning::UnsupportedObjects) && b.notes.contains(&Warning::TooDeep));
+        assert!(doc.images.is_empty());
+        assert!(!doc.swatches.iter().any(|s| s.name == "Bitmap only ink"));
+    }
+
+    #[test]
+    fn unsupported_bitmaps_leave_empty_clip_frames_as_plain_shapes() {
+        for behind in [false, true] {
+            let container = cd::Shape {
+                geometry: Geometry::Rect { w: 20.0, h: 10.0, radii: [0.0; 4] },
+                matrix: cd::Matrix::IDENTITY,
+                fill: Some(cd::Color::Rgb([1.0, 0.0, 0.0])),
+                outline: Some(cd::Outline {
+                    width: 2.0,
+                    color: cd::Color::Gray(1.0),
+                    cap: cd::Cap::Butt,
+                    join: cd::Join::Miter,
+                    dashes: vec![],
+                    behind_fill: behind,
+                    scale_with: false,
+                }),
+                nonzero: false,
+                opacity: 0.4,
+                blend: cd::Blend::Multiply,
+                flags: cd::Flags { hidden: true, locked: true },
+            };
+            let image = cd::Object::Image(Box::new(cd::Image {
+                raster: Arc::new(cd::Raster { width: 1, height: 1, pixels: cd::Pixels::Gray(vec![0]), alpha: None }),
+                matrix: cd::Matrix::IDENTITY,
+                fill: None,
+                outline: None,
+                mono: None,
+                opacity: 1.0,
+                blend: cd::Blend::Normal,
+                flags: cd::Flags::default(),
+            }));
+            let mut b = Builder::new();
+            let object = cd::Object::Clip { container: Box::new(container), objects: vec![image] };
+            let nodes = b.objects(std::slice::from_ref(&object), Affine::IDENTITY);
+            let [plain] = nodes.as_slice() else { panic!("{nodes:?}") };
+            assert!(matches!(plain.kind, NodeKind::Path { clipping: false, .. }));
+            assert!(!plain.visible && plain.locked);
+            assert!((plain.opacity - 0.4).abs() < 1e-6 && plain.blend == BlendMode::Multiply);
+            let items = plain.appearance.items.as_slice();
+            if behind {
+                assert!(matches!(items, [AppearanceItem::Stroke(_), AppearanceItem::Fill(_)]));
+            } else {
+                assert!(matches!(items, [AppearanceItem::Fill(_), AppearanceItem::Stroke(_)]));
+            }
+            assert!(b.notes.contains(&Warning::UnsupportedObjects) && b.doc.images.is_empty());
+            let d = cd::Drawing {
+                version: 1300,
+                page_size: None,
+                pages: (0..2).map(|_| cd::Page { size: None, layers: vec![] }).collect(),
+                master: vec![cd::Layer {
+                    name: "M".into(),
+                    kind: cd::LayerKind::Drawing,
+                    flags: cd::Flags::default(),
+                    objects: vec![object],
+                    guides: vec![],
+                }],
+                guides: vec![],
+                warnings: vec![],
+            };
+            let mut b = Builder::new();
+            b.copies_left = 1;
+            let doc = b.document(&d);
+            let copied = doc.layers.first().and_then(|l| l.children()).unwrap();
+            assert_eq!(copied.len(), 1, "an empty frame costs one ordinary shape, even with an outline behind its fill");
+            assert!(matches!(copied[0].kind, NodeKind::Path { clipping: false, .. }));
+            assert!(b.notes.contains(&Warning::TooDeep) && doc.images.is_empty());
+        }
     }
 
     /// An outline scaled with the shape takes the square root of the matrix's area factor on its

@@ -112,7 +112,7 @@ pub(super) fn import(bytes: &[u8]) -> Result<(Document, Vec<String>)> {
         why => err(format!("this CDR drawing can't be read ({why})")),
     })?;
     let (doc, mut warnings) = build(&d, note, PAGES_CUT);
-    if d.version >= FRAMES_FROM && d.warnings.iter().any(|w| matches!(w, Warning::UnsupportedObjects | Warning::TooDeep)) {
+    if d.version >= FRAMES_FROM && (d.warnings.contains(&Warning::TooDeep) || warnings.iter().any(|w| w == UNSUPPORTED_OBJECTS)) {
         warnings.push(EMPTY_FRAMES.to_string());
     }
     Ok((doc, warnings))
@@ -413,28 +413,51 @@ impl shapes::Builder {
     }
 }
 
-/// What one copy of `objects` takes: each object, each subpath and segment of its path, and each
-/// dash of its outline, since every copy builds its own path and dash pattern.
+/// The old reader removed bitmaps and groups left empty by them. A clip with no remaining
+/// objects became its ordinary container shape, not an empty clipping group.
+fn has_art(objects: &[cd::Object]) -> bool {
+    objects.iter().any(|o| match o {
+        cd::Object::Image(_) => false,
+        cd::Object::Group { objects, .. } => has_art(objects),
+        cd::Object::Shape(_) | cd::Object::Clip { .. } => true,
+    })
+}
+
+/// What one mapped copy of `objects` takes: each mapped object, each subpath and segment of its
+/// path, and each dash of its outline. Unsupported bitmaps add no nodes or pixel payload.
 fn copy_cost(objects: &[cd::Object]) -> usize {
     let mut n: usize = 0;
-    let mut stack: Vec<&cd::Object> = objects.iter().collect();
-    while let Some(o) = stack.pop() {
-        n = n.saturating_add(1);
-        match o {
-            cd::Object::Group { objects: kids, .. } => stack.extend(kids),
-            cd::Object::Shape(s) => n = n.saturating_add(shape_cost(s)),
-            cd::Object::Clip { container, objects } => {
-                // A container whose outline is behind its fill is built twice, as that outline
-                // and as the clipping path, inside a group of their own.
-                n = n.saturating_add(shape_cost(container));
-                // The second path, without the dashes, which only the outline shape has, and the
-                // group around the two.
-                if container.outline.as_ref().is_some_and(|o| o.behind_fill) {
-                    n = n.saturating_add(2 + path_cost(container));
+    let mut stack: Vec<_> = objects.iter().map(|o| (o, None)).collect();
+    while let Some((o, start)) = stack.pop() {
+        let cost = match o {
+            cd::Object::Image(_) => 0,
+            cd::Object::Shape(s) => 1usize.saturating_add(shape_cost(s)),
+            cd::Object::Group { objects, .. } => match start {
+                Some(before) => usize::from(n > before),
+                None => {
+                    stack.push((o, Some(n)));
+                    stack.extend(objects.iter().map(|o| (o, None)));
+                    0
                 }
-                stack.extend(objects);
-            }
-        }
+            },
+            cd::Object::Clip { container, objects } => match start {
+                Some(before) => {
+                    let mut cost = 1usize.saturating_add(shape_cost(container));
+                    // Only a frame with mapped contents needs the extra clipping path and
+                    // group around an outline behind its fill.
+                    if n > before && container.outline.as_ref().is_some_and(|o| o.behind_fill) {
+                        cost = cost.saturating_add(2 + path_cost(container));
+                    }
+                    cost
+                }
+                None => {
+                    stack.push((o, Some(n)));
+                    stack.extend(objects.iter().map(|o| (o, None)));
+                    0
+                }
+            },
+        };
+        n = n.saturating_add(cost);
     }
     n
 }
