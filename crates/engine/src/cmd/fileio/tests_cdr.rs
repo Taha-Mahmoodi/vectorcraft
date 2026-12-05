@@ -51,18 +51,38 @@ fn bitmaps_remain_unsupported_without_losing_supported_art() {
     let opened = open_bytes(&mut s, "bitmap.cdr", &bytes, None).unwrap();
     assert!(opened["warnings"].to_string().contains("text, bitmaps"), "{opened}");
     let doc = &s.doc().unwrap().doc;
+    let source_frame = doc.artboards[0].rect;
     let art = paths(doc);
     let widths: Vec<_> = art.iter().map(|n| n.geometric_bounds().unwrap().width().round() as u32).collect();
     assert_eq!(widths, [10, 20], "supported art retains its bottom-to-top order");
     assert!(art.iter().all(|n| matches!(n.kind, NodeKind::Path { .. })) && doc.images.is_empty());
     s.execute("file.new", &json!({"width":100,"height":100})).unwrap();
+    let before = &s.doc().unwrap().doc;
+    let baseline = paths(before);
+    let background = before.setup.background;
+    let board = before.artboards[0].rect;
     let placed = s.execute("file.place", &json!({"name":"bitmap.cdr", "dataBase64":vectorcraft_format::base64_encode(&bytes)})).unwrap();
     assert!(placed["warnings"].to_string().contains("text, bitmaps"), "{placed}");
     let doc = &s.doc().unwrap().doc;
-    let art = paths(doc);
-    let widths: Vec<_> = art.iter().map(|n| n.geometric_bounds().unwrap().width().round() as u32).collect();
-    assert_eq!(widths, [10, 20]);
-    assert!(art.iter().all(|n| matches!(n.kind, NodeKind::Path { .. })) && doc.images.is_empty());
+    let [id] = placed["ids"].as_array().unwrap().as_slice() else { panic!("{placed}") };
+    let placed_node = doc.node(vectorcraft_doc::NodeId(id.as_u64().unwrap())).unwrap();
+    let NodeKind::Group { children, clip: true } = &placed_node.kind else { panic!("{placed_node:?}") };
+    // Place crops this format to its source page: the mask is not imported bitmap art.
+    let [frame, back, front] = children.as_slice() else { panic!("{children:?}") };
+    assert!(matches!(frame.kind, NodeKind::Path { clipping: true, .. }));
+    let bounds = frame.geometric_bounds().unwrap();
+    assert!((bounds.width() - source_frame.width()).abs() < 1e-6 && (bounds.height() - source_frame.height()).abs() < 1e-6);
+    assert!([back, front].iter().all(|n| matches!(n.kind, NodeKind::Path { clipping: false, .. })));
+    let widths = [back, front].map(|n| n.geometric_bounds().unwrap().width().round() as u32);
+    assert_eq!(widths, [10, 20], "the placed subtree retains both supported shapes in paint order");
+    for old in &baseline {
+        assert_eq!(doc.node(old.id), Some(old), "Place must preserve pre-existing destination art");
+    }
+    assert_eq!(doc.setup.background, background);
+    assert_eq!(doc.artboards[0].rect, board);
+    let all = paths(doc);
+    assert_eq!(all.len(), baseline.len() + 3, "only the source-page mask and two supported paths are added");
+    assert!(all.iter().all(|n| !matches!(n.kind, NodeKind::Image(_))) && doc.images.is_empty());
 }
 
 #[test]
