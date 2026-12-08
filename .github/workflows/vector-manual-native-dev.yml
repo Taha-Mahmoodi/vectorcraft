@@ -1,0 +1,198 @@
+name: Vector Quiet 64483 manual DEV candidate
+
+"on":
+  push:
+    branches: [ci/vector-manual-64483-native-dev-20261208]
+
+permissions:
+  contents: read
+
+jobs:
+  native-dev:
+    if: github.repository == 'Taha-Mahmoodi/vectorcraft'
+    runs-on: macos-15
+    timeout-minutes: 120
+    env:
+      RUSTFLAGS: ""
+      RUSTDOCFLAGS: ""
+      CARGO_TERM_COLOR: never
+      SOURCE_SHA: 64483c4badc6e5b5e849ec96a8afb29c1ab97971
+      SOURCE_TREE: 9986f20bc142944c8acf8622c0167348bfdc4079
+      CANONICAL_SHA: c7008e7c756da46299cfc27e5bc9910425405f97
+      FONT_SHA: 16bbfc3d451fad51971ca3f2a28c1e69e279b67c
+      FONT_TREE: fb44bca09b2968f71e94654e9024734c6a3cbe62
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a
+        with:
+          egress-policy: audit
+      - name: Check out the exact app source, not the helper commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: storytold/vectorcraft
+          ref: 64483c4badc6e5b5e849ec96a8afb29c1ab97971
+          path: app
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Check out the required font source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: storytold/craft-fonts
+          ref: 16bbfc3d451fad51971ca3f2a28c1e69e279b67c
+          path: craft-fonts
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Use the accepted CI Rust version
+        uses: step-security/dtolnay-rust-toolchain@8dd607977d06adf4ed49b190381e74c17a9dd25f
+        with:
+          toolchain: 1.100.1
+          targets: aarch64-apple-darwin
+      - name: Prepare private outputs and bind inputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          work="$(mktemp -d "$RUNNER_TEMP/vector-manual-64483-XXXXXXXX")"
+          mkdir "$work/target" "$work/dist" "$work/cargo" "$work/tmp" "$work/upload"
+          echo "MANUAL_WORK=$work" >> "$GITHUB_ENV"
+          cd "$GITHUB_WORKSPACE/app"
+          [[ "$(uname -s)" == Darwin && "$(uname -m)" == arm64 ]]
+          [[ "$(git rev-parse HEAD)" == "$SOURCE_SHA" ]]
+          [[ "$(git rev-parse 'HEAD^{tree}')" == "$SOURCE_TREE" ]]
+          parents="$(git cat-file -p HEAD | awk '$1 == "parent" {print $2}')"
+          [[ "$parents" == $'0af3f588cd2349e767f2f58becaf7c724975fef7\nab59c04b03c38313c04c6f626056b548dfd44f22' ]]
+          [[ -z "$(git status --porcelain)" ]]
+          [[ "$(git -C ../craft-fonts rev-parse HEAD)" == "$FONT_SHA" ]]
+          [[ "$(git -C ../craft-fonts rev-parse 'HEAD^{tree}')" == "$FONT_TREE" ]]
+          [[ -z "$(git -C ../craft-fonts status --porcelain)" ]]
+          python3 - <<'PY'
+          import os, pathlib, tomllib
+          data = tomllib.loads(pathlib.Path("Cargo.toml").read_text())
+          entries = list(data["workspace"]["dependencies"].values())
+          entries += list(data.get("patch", {}).get("crates-io", {}).values())
+          canonical = [x for x in entries if isinstance(x, dict) and x.get("git", "").removesuffix(".git") == "https://github.com/storytold/craft-libs"]
+          if not canonical or any(x.get("rev") != os.environ["CANONICAL_SHA"] for x in canonical):
+              raise SystemExit("canonical craft-libs revision mismatch")
+          PY
+          base="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"].split("-")[0])')"
+          date="$(date -u +%Y-%m-%d)"
+          {
+            echo "VECTORCRAFT_BUILD_CHANNEL=nightly-v1"
+            echo "VECTORCRAFT_BUILD_SHA=$SOURCE_SHA"
+            echo "VECTORCRAFT_BUILD_DATE=$date"
+            echo "VECTORCRAFT_VERSION=$base-nightly.${date//-/}.$GITHUB_RUN_NUMBER.$GITHUB_RUN_ATTEMPT.g${SOURCE_SHA:0:12}"
+            echo "CRAFT_FONTS_DIR=$GITHUB_WORKSPACE/craft-fonts"
+            echo "CRAFT_FONTS_REQUIRED=1"
+          } >> "$GITHUB_ENV"
+          shasum -a 256 Cargo.toml Cargo.lock > "$work/inputs.sha256"
+      - name: Build only the native DEV GUI and package the ordinary Nightly structure
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          cd "$GITHUB_WORKSPACE/app"
+          unset CARGO_ENCODED_RUSTFLAGS CARGO_INCREMENTAL
+          if env | grep -q '^CARGO_PROFILE_'; then
+            echo 'refusing inherited Cargo profile overrides' >&2
+            exit 1
+          fi
+          export CARGO_HOME="$MANUAL_WORK/cargo"
+          export CARGO_TARGET_DIR="$MANUAL_WORK/target"
+          export DIST="$MANUAL_WORK/dist"
+          export TMPDIR="$MANUAL_WORK/tmp/"
+          export MACOSX_DEPLOYMENT_TARGET=11.0
+          . packaging/nightly-common.sh
+          . packaging/macos/nightly-lib.sh
+          nightly_refuse_signing_env
+          nightly_init macos aarch64 aarch64-apple-darwin
+          # Do not call nightly_compile_gui: it hardcodes --release and its release output path.
+          cargo build --locked -p vectorcraft --target aarch64-apple-darwin --jobs 1
+          gui="$CARGO_TARGET_DIR/aarch64-apple-darwin/debug/vectorcraft"
+          [[ -f "$gui" && ! -L "$gui" && -x "$gui" ]]
+          [[ "$(git rev-parse HEAD)" == "$SOURCE_SHA" && -z "$(git status --porcelain)" ]]
+          shasum -a 256 -c "$MANUAL_WORK/inputs.sha256"
+          app="$NIGHTLY_WORK/stage/$MAC_NIGHTLY_APP"
+          mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources/docs"
+          cp "$gui" "$app/Contents/MacOS/VectorCraft"
+          chmod 755 "$app/Contents/MacOS/VectorCraft"
+          cp assets/app-icon/vectorcraft-nightly.icns "$app/Contents/Resources/vectorcraft-nightly.icns"
+          nightly_copy_notices "$app/Contents/Resources/docs"
+          cp packaging/macos/Info.plist.in "$NIGHTLY_WORK/Info.plist.in"
+          (cd "$NIGHTLY_WORK" && python3 "$ROOT/packaging/macos/nightly_plist.py" \
+            --template Info.plist.in --output "stage/$MAC_NIGHTLY_APP/Contents/Info.plist" \
+            --version "$VERSION" --source-commit "$SOURCE_SHA")
+          plutil -lint "$app/Contents/Info.plist"
+          printf 'APPL????' > "$app/Contents/PkgInfo"
+          mac_nightly_check_bundle "$NIGHTLY_WORK/stage" "$VERSION"
+          ditto -c -k --norsrc --noextattr --noacl --keepParent "$app" "$NIGHTLY_WORK/archive.zip"
+          archive="$DIST/vectorcraft-$VERSION-macos-aarch64-nightly.zip"
+          nightly_publish_archive "$NIGHTLY_WORK/archive.zip" "$archive"
+          python3 - "$archive" <<'PY'
+          import json, os, pathlib, subprocess, sys, zipfile
+          COMPRESSED_LIMIT = 256 * 1024 * 1024
+          UNPACKED_LIMIT = 1024 * 1024 * 1024
+          def within_limits(compressed, unpacked):
+              return 0 < compressed <= COMPRESSED_LIMIT and 0 < unpacked <= UNPACKED_LIMIT
+          archive = pathlib.Path(sys.argv[1])
+          compressed = archive.stat().st_size
+          with zipfile.ZipFile(archive) as z:
+              unpacked = sum(x.file_size for x in z.infolist())
+          if not within_limits(compressed, unpacked):
+              raise SystemExit(f"candidate exceeds limits: compressed={compressed}, unpacked={unpacked}")
+          (pathlib.Path(os.environ["MANUAL_WORK"]) / "sizes.json").write_text(json.dumps({"compressed_bytes": compressed, "unpacked_bytes": unpacked}))
+          PY
+          RUNNER_TEMP="$MANUAL_WORK/tmp" bash packaging/macos/nightly-verify.sh --expect unsigned --input "$archive"
+          # This is a version-only smoke, not GUI, accessibility, persistence or release proof.
+          python3 - "$archive" <<'PY'
+          import hashlib, json, os, pathlib, subprocess, sys
+          def sha(path):
+              h = hashlib.sha256()
+              with open(path, "rb") as f:
+                  for block in iter(lambda: f.read(1024 * 1024), b""):
+                      h.update(block)
+              return h.hexdigest()
+          work = pathlib.Path(os.environ["MANUAL_WORK"])
+          archive = pathlib.Path(sys.argv[1])
+          receipt = {
+              "source_sha": os.environ["SOURCE_SHA"], "source_tree": os.environ["SOURCE_TREE"],
+              "ordered_parents": ["0af3f588cd2349e767f2f58becaf7c724975fef7", "ab59c04b03c38313c04c6f626056b548dfd44f22"],
+              "quiet_pr": 3848, "fields_and_icons_not_included": [3915, 7836],
+              "canonical_craft_libs": os.environ["CANONICAL_SHA"], "font_sha": os.environ["FONT_SHA"], "font_tree": os.environ["FONT_TREE"],
+              "helper_sha": os.environ["GITHUB_SHA"], "run_id": os.environ["GITHUB_RUN_ID"], "attempt": os.environ["GITHUB_RUN_ATTEMPT"],
+              "run_url": f"https://github.com/{os.environ['GITHUB_REPOSITORY']}/actions/runs/{os.environ['GITHUB_RUN_ID']}",
+              "target": "aarch64-apple-darwin", "profile": "dev", "default_features": ["wgpu", "accessibility"],
+              "command": "cargo build --locked -p vectorcraft --target aarch64-apple-darwin --jobs 1",
+              "rustflags": "", "cargo_profile_overrides": False, "incremental": "repository default",
+              "build_channel": "nightly-v1", "version": os.environ["VECTORCRAFT_VERSION"],
+              "rustc": subprocess.check_output(["rustc", "-Vv"], text=True), "cargo": subprocess.check_output(["cargo", "-V"], text=True).strip(),
+              "runner_os": subprocess.check_output(["sw_vers"], text=True), "runner_arch": subprocess.check_output(["uname", "-m"], text=True).strip(),
+              "cargo_lock_sha256": sha(pathlib.Path("Cargo.lock")), "cargo_toml_sha256": sha(pathlib.Path("Cargo.toml")),
+              "archive": archive.name, "archive_sha256": sha(archive), "limits": {"compressed_bytes": 268435456, "unpacked_bytes": 1073741824},
+              "sizes": json.loads((work / "sizes.json").read_text()),
+              "checks": ["exact source/tree/ordered parents", "canonical revision", "required font source", "clean source and unchanged inputs", "arm64 bundle structure", "plain and isolated-profile version queries"],
+              "qualification": "Unsigned DEV manual-test candidate. No Developer ID/notarization, GUI pass, native persistence/AX pass, release equivalence, merge or deployment claim."
+          }
+          data = (json.dumps(receipt, indent=2) + "\n").encode()
+          if len(data) > 65536:
+              raise SystemExit("provenance receipt exceeds 64KiB")
+          (work / "upload" / "provenance.json").write_bytes(data)
+          PY
+          mv "$archive" "$MANUAL_WORK/upload/"
+          [[ "$(git rev-parse HEAD)" == "$SOURCE_SHA" && -z "$(git status --porcelain)" ]]
+          shasum -a 256 -c "$MANUAL_WORK/inputs.sha256"
+      - name: Keep only the bounded DEV candidate and small provenance receipt
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: vector-quiet-64483-native-dev-arm64
+          path: ${{ env.MANUAL_WORK }}/upload/*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+      - name: Remove only this job's private build outputs
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -n "${MANUAL_WORK:-}" && "$MANUAL_WORK" == "$RUNNER_TEMP"/vector-manual-64483-* && -d "$MANUAL_WORK" && ! -L "$MANUAL_WORK" ]]; then
+            rm -rf -- "$MANUAL_WORK"
+          fi
