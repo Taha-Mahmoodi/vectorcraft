@@ -8,7 +8,7 @@ permissions:
 jobs:
   native-dev:
     if: github.repository == 'Taha-Mahmoodi/vectorcraft'
-    runs-on: macos-15
+    runs-on: macos-15-intel
     timeout-minutes: 120
     env:
       RUSTFLAGS: ""
@@ -54,7 +54,7 @@ jobs:
           mkdir "$work/target" "$work/dist" "$work/cargo" "$work/tmp" "$work/upload"
           echo "MANUAL_WORK=$work" >> "$GITHUB_ENV"
           cd "$GITHUB_WORKSPACE/app"
-          [[ "$(uname -s)" == Darwin && "$(uname -m)" == arm64 ]]
+          [[ "$(uname -s)" == Darwin && "$(uname -m)" == x86_64 ]]
           [[ "$(git rev-parse HEAD)" == "$SOURCE_SHA" ]]
           [[ "$(git rev-parse 'HEAD^{tree}')" == "$SOURCE_TREE" ]]
           parents="$(git cat-file -p HEAD | awk '$1 == "parent" {print $2}')"
@@ -83,7 +83,7 @@ jobs:
             echo "CRAFT_FONTS_REQUIRED=1"
           } >> "$GITHUB_ENV"
           shasum -a 256 Cargo.toml Cargo.lock > "$work/inputs.sha256"
-      - name: Build only the native DEV GUI and package the ordinary Nightly structure
+      - name: Cross-build the ARM64 DEV GUI on standard Intel macOS and package Nightly structure
         shell: bash
         run: |
           set -euo pipefail
@@ -99,6 +99,9 @@ jobs:
           export DIST="$MANUAL_WORK/dist"
           export TMPDIR="$MANUAL_WORK/tmp/"
           export MACOSX_DEPLOYMENT_TARGET=11.0
+          SDKROOT="$(xcrun --sdk macosx --show-sdk-path)"
+          [[ "$SDKROOT" == /* && -d "$SDKROOT" ]] || exit 1
+          export SDKROOT
           . packaging/nightly-common.sh
           . packaging/macos/nightly-lib.sh
           nightly_refuse_signing_env
@@ -139,8 +142,14 @@ jobs:
               raise SystemExit(f"candidate exceeds limits: compressed={compressed}, unpacked={unpacked}")
           (pathlib.Path(os.environ["MANUAL_WORK"]) / "sizes.json").write_text(json.dumps({"compressed_bytes": compressed, "unpacked_bytes": unpacked}))
           PY
-          RUNNER_TEMP="$MANUAL_WORK/tmp" bash packaging/macos/nightly-verify.sh --expect unsigned --input "$archive"
-          # This is a version-only smoke, not GUI, accessibility, persistence or release proof.
+          mac_nightly_check_zip_entries "$archive"
+          rm -rf -- "$NIGHTLY_WORK/stage"
+          check="$(mktemp -d "$MANUAL_WORK/tmp/vectorcraft-nightly-static.XXXXXX")"
+          ditto -x -k --norsrc --noextattr "$archive" "$check/payload"
+          mac_nightly_check_bundle "$check/payload" "$VERSION"
+          rm -rf -- "$check"
+          # The Intel host cannot execute this ARM64 binary. Plain and isolated-profile
+          # --version verification is mandatory at actual ARM64 intake before handoff.
           python3 - "$archive" <<'PY'
           import hashlib, json, os, pathlib, subprocess, sys
           def sha(path):
@@ -167,8 +176,10 @@ jobs:
               "cargo_lock_sha256": sha(pathlib.Path("Cargo.lock")), "cargo_toml_sha256": sha(pathlib.Path("Cargo.toml")),
               "archive": archive.name, "archive_sha256": sha(archive), "limits": {"compressed_bytes": 268435456, "unpacked_bytes": 1073741824},
               "sizes": json.loads((work / "sizes.json").read_text()),
-              "checks": ["exact source/tree/ordered parents", "canonical revision", "required font source", "clean source and unchanged inputs", "arm64 bundle structure", "plain and isolated-profile version queries"],
-              "qualification": "Unsigned DEV manual-test candidate. No Developer ID/notarization, GUI pass, native persistence/AX pass, release equivalence, merge or deployment claim."
+              "checks": ["exact source/tree/ordered parents", "canonical revision", "required font source", "clean source and unchanged inputs", "arm64 bundle structure", "archive size limits", "safe ZIP entries and extracted arm64 bundle"],
+              "build_host_label": "macos-15-intel", "cross_compiled": True, "sdk_root": os.environ["SDKROOT"],
+              "runtime_verification": {"status": "required_at_arm64_intake", "required_before": "manual-test handoff", "checks": ["plain --version", "isolated-profile --version"], "reason": "Intel build host cannot execute ARM64 target"},
+              "qualification": "Cross-built unsigned ARM64 DEV candidate; actual ARM64 runtime verification remains mandatory before handoff. No Developer ID/notarization, GUI pass, native persistence/AX pass, release equivalence, merge or deployment claim."
           }
           data = (json.dumps(receipt, indent=2) + "\n").encode()
           if len(data) > 65536:
