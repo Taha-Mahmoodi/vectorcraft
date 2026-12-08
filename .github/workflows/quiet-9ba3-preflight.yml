@@ -1,8 +1,6 @@
 name: Vector Quiet 64483 manual DEV candidate
 
-"on":
-  push:
-    branches: [ci/vector-manual-64483-native-dev-20261208]
+"on": workflow_dispatch
 
 permissions:
   contents: read
