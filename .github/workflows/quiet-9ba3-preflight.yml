@@ -9,7 +9,7 @@ jobs:
   native-dev:
     if: github.repository == 'Taha-Mahmoodi/vectorcraft'
     runs-on: macos-15-intel
-    timeout-minutes: 120
+    timeout-minutes: 360
     env:
       RUSTFLAGS: ""
       RUSTDOCFLAGS: ""
