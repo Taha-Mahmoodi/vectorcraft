@@ -1,4 +1,4 @@
-name: Vector Quiet 64483 manual DEV candidate
+name: Vector Quiet ab59 manual DEV candidate
 
 "on": workflow_dispatch
 
@@ -14,9 +14,9 @@ jobs:
       RUSTFLAGS: ""
       RUSTDOCFLAGS: ""
       CARGO_TERM_COLOR: never
-      SOURCE_SHA: 64483c4badc6e5b5e849ec96a8afb29c1ab97971
-      SOURCE_TREE: 9986f20bc142944c8acf8622c0167348bfdc4079
-      CANONICAL_SHA: c7008e7c756da46299cfc27e5bc9910425405f97
+      SOURCE_SHA: ab59c04b03c38313c04c6f626056b548dfd44f22
+      SOURCE_TREE: 383ba03efcef8206ccb7ae469d4cb2e8931c3a51
+      CANONICAL_SHA: 9ade0099709b03ef75ff235142359a5d78944f89
       FONT_SHA: 16bbfc3d451fad51971ca3f2a28c1e69e279b67c
       FONT_TREE: fb44bca09b2968f71e94654e9024734c6a3cbe62
     steps:
@@ -27,8 +27,8 @@ jobs:
       - name: Check out the exact app source, not the helper commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          repository: storytold/vectorcraft
-          ref: 64483c4badc6e5b5e849ec96a8afb29c1ab97971
+          repository: Taha-Mahmoodi/vectorcraft
+          ref: ab59c04b03c38313c04c6f626056b548dfd44f22
           path: app
           fetch-depth: 1
           persist-credentials: false
@@ -50,7 +50,7 @@ jobs:
         run: |
           set -euo pipefail
           umask 077
-          work="$(mktemp -d "$RUNNER_TEMP/vector-manual-64483-XXXXXXXX")"
+          work="$(mktemp -d "$RUNNER_TEMP/vector-manual-ab59-XXXXXXXX")"
           mkdir "$work/target" "$work/dist" "$work/cargo" "$work/tmp" "$work/upload"
           echo "MANUAL_WORK=$work" >> "$GITHUB_ENV"
           cd "$GITHUB_WORKSPACE/app"
@@ -58,7 +58,7 @@ jobs:
           [[ "$(git rev-parse HEAD)" == "$SOURCE_SHA" ]]
           [[ "$(git rev-parse 'HEAD^{tree}')" == "$SOURCE_TREE" ]]
           parents="$(git cat-file -p HEAD | awk '$1 == "parent" {print $2}')"
-          [[ "$parents" == $'0af3f588cd2349e767f2f58becaf7c724975fef7\nab59c04b03c38313c04c6f626056b548dfd44f22' ]]
+          [[ "$parents" == $'bd448807d9ab2d27ecae20009602635fe210ccc9\n50b776c53080fac6ab9f768db74965c10fddee91' ]]
           [[ -z "$(git status --porcelain)" ]]
           [[ "$(git -C ../craft-fonts rev-parse HEAD)" == "$FONT_SHA" ]]
           [[ "$(git -C ../craft-fonts rev-parse 'HEAD^{tree}')" == "$FONT_TREE" ]]
@@ -82,7 +82,10 @@ jobs:
             echo "CRAFT_FONTS_DIR=$GITHUB_WORKSPACE/craft-fonts"
             echo "CRAFT_FONTS_REQUIRED=1"
           } >> "$GITHUB_ENV"
-          shasum -a 256 Cargo.toml Cargo.lock > "$work/inputs.sha256"
+          printf '%s  %s\n' \
+            ac62c150724909592f92f382449e300090606cfe433bf5d5daa9ee0be39f9412 Cargo.toml \
+            29805d52e1d0f5d4407c0de229cd7c6513e9a4441232d4bf47380693a44107e9 Cargo.lock > "$work/inputs.sha256"
+          shasum -a 256 -c "$work/inputs.sha256"
       - name: Cross-build the ARM64 DEV GUI on standard Intel macOS and package Nightly structure
         shell: bash
         run: |
@@ -161,8 +164,9 @@ jobs:
           work = pathlib.Path(os.environ["MANUAL_WORK"])
           archive = pathlib.Path(sys.argv[1])
           receipt = {
+              "source_repository": "Taha-Mahmoodi/vectorcraft",
               "source_sha": os.environ["SOURCE_SHA"], "source_tree": os.environ["SOURCE_TREE"],
-              "ordered_parents": ["0af3f588cd2349e767f2f58becaf7c724975fef7", "ab59c04b03c38313c04c6f626056b548dfd44f22"],
+              "ordered_parents": ["bd448807d9ab2d27ecae20009602635fe210ccc9", "50b776c53080fac6ab9f768db74965c10fddee91"],
               "quiet_pr": 3848, "fields_and_icons_not_included": [3915, 7836],
               "canonical_craft_libs": os.environ["CANONICAL_SHA"], "font_sha": os.environ["FONT_SHA"], "font_tree": os.environ["FONT_TREE"],
               "helper_sha": os.environ["GITHUB_SHA"], "run_id": os.environ["GITHUB_RUN_ID"], "attempt": os.environ["GITHUB_RUN_ATTEMPT"],
@@ -176,7 +180,7 @@ jobs:
               "cargo_lock_sha256": sha(pathlib.Path("Cargo.lock")), "cargo_toml_sha256": sha(pathlib.Path("Cargo.toml")),
               "archive": archive.name, "archive_sha256": sha(archive), "limits": {"compressed_bytes": 268435456, "unpacked_bytes": 1073741824},
               "sizes": json.loads((work / "sizes.json").read_text()),
-              "checks": ["exact source/tree/ordered parents", "canonical revision", "required font source", "clean source and unchanged inputs", "arm64 bundle structure", "archive size limits", "safe ZIP entries and extracted arm64 bundle"],
+              "checks": ["exact source/tree/ordered parents", "published craft-libs revision", "required font source", "qualified Cargo manifest and lock hashes", "clean source and unchanged inputs", "arm64 bundle structure", "archive size limits", "safe ZIP entries and extracted arm64 bundle"],
               "build_host_label": "macos-15-intel", "cross_compiled": True, "sdk_root": os.environ["SDKROOT"],
               "runtime_verification": {"status": "required_at_arm64_intake", "required_before": "manual-test handoff", "checks": ["plain --version", "isolated-profile --version"], "reason": "Intel build host cannot execute ARM64 target"},
               "qualification": "Cross-built unsigned ARM64 DEV candidate; actual ARM64 runtime verification remains mandatory before handoff. No Developer ID/notarization, GUI pass, native persistence/AX pass, release equivalence, merge or deployment claim."
@@ -185,6 +189,7 @@ jobs:
           if len(data) > 65536:
               raise SystemExit("provenance receipt exceeds 64KiB")
           (work / "upload" / "provenance.json").write_bytes(data)
+          print(data.decode(), end="")
           PY
           mv "$archive" "$MANUAL_WORK/upload/"
           [[ "$(git rev-parse HEAD)" == "$SOURCE_SHA" && -z "$(git status --porcelain)" ]]
@@ -192,7 +197,7 @@ jobs:
       - name: Keep only the bounded DEV candidate and small provenance receipt
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: vector-quiet-64483-native-dev-arm64
+          name: vector-quiet-ab59-native-dev-arm64
           path: ${{ env.MANUAL_WORK }}/upload/*
           if-no-files-found: error
           compression-level: 0
@@ -202,6 +207,6 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          if [[ -n "${MANUAL_WORK:-}" && "$MANUAL_WORK" == "$RUNNER_TEMP"/vector-manual-64483-* && -d "$MANUAL_WORK" && ! -L "$MANUAL_WORK" ]]; then
+          if [[ -n "${MANUAL_WORK:-}" && "$MANUAL_WORK" == "$RUNNER_TEMP"/vector-manual-ab59-* && -d "$MANUAL_WORK" && ! -L "$MANUAL_WORK" ]]; then
             rm -rf -- "$MANUAL_WORK"
           fi
